@@ -109,6 +109,11 @@ class OtterAI:
         Raises:
             OtterAIException: if any page request returns a non-200 status.
         """
+        # The Otter backend requires ``modified_after`` on every paginated
+        # call — omitting it on the second page returns a 400 with
+        # "missing modified_after". Default to 0 so "all time" still works.
+        effective_after = 0 if modified_after is None else modified_after
+
         last_load_ts = None
         seen_tokens = set()
 
@@ -118,7 +123,7 @@ class OtterAI:
                 page_size=page_size,
                 source=source,
                 last_load_ts=last_load_ts,
-                modified_after=modified_after,
+                modified_after=effective_after,
             )
             status = resp.get('status')
             if status != 200:

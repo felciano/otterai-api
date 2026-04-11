@@ -3,6 +3,9 @@ import xml.etree.ElementTree as ET
 import requests
 import json
 
+from otterai.models import Folder, Speech
+
+
 class OtterAIException(Exception):
     pass
 
@@ -75,11 +78,82 @@ class OtterAI:
                 'page_size': page_size,
                 'source': source}
         if last_load_ts is not None:
-            payload['last_load_ts'] = last_load_ts
+            # Otter's API silently returns 0 results for non-integer
+            # pagination tokens, so coerce to int.
+            payload['last_load_ts'] = int(last_load_ts)
         if modified_after is not None:
-            payload['modified_after'] = modified_after
+            # Same gotcha: float modified_after values silently produce
+            # an empty response. Cast to int so callers never hit it.
+            payload['modified_after'] = int(modified_after)
         response = self._session.get(speeches_url, params=payload)
         return self._handle_response(response)
+
+    def iter_speeches(self, modified_after=None, folder=0, page_size=45, source="owned"):
+        """Yield Speech objects, paginating through the full list.
+
+        Hides the ``last_load_ts`` cursor-handling that ``get_speeches``
+        exposes. Terminates when the server sets ``end_of_list``, returns
+        an empty batch, or reuses a pagination token (defensive guard).
+
+        Args:
+            modified_after: Optional Unix timestamp (int or float — cast
+                internally). When provided, only speeches modified after
+                this time are returned.
+            folder: Folder ID filter (0 = all folders).
+            page_size: Requested page size (server may override).
+            source: Source filter (default "owned").
+
+        Yields:
+            Speech: one typed Speech per record, in server order.
+
+        Raises:
+            OtterAIException: if any page request returns a non-200 status.
+        """
+        last_load_ts = None
+        seen_tokens = set()
+
+        while True:
+            resp = self.get_speeches(
+                folder=folder,
+                page_size=page_size,
+                source=source,
+                last_load_ts=last_load_ts,
+                modified_after=modified_after,
+            )
+            status = resp.get('status')
+            if status != 200:
+                raise OtterAIException(
+                    f"get_speeches returned status {status}"
+                )
+            data = resp.get('data', {}) or {}
+            batch = data.get('speeches', []) or []
+            for raw in batch:
+                yield Speech.from_api_dict(raw)
+
+            if not batch:
+                break
+            if data.get('end_of_list', False):
+                break
+            next_token = data.get('last_load_ts')
+            if next_token is None or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            last_load_ts = next_token
+
+    def get_folder_map(self):
+        """Return dict[folder_id, Folder] — typed wrapper over get_folders().
+
+        Raises:
+            OtterAIException: if the underlying call returns non-200.
+        """
+        resp = self.get_folders()
+        status = resp.get('status')
+        if status != 200:
+            raise OtterAIException(
+                f"get_folders returned status {status}"
+            )
+        folders_raw = (resp.get('data', {}) or {}).get('folders', []) or []
+        return {f['id']: Folder.from_api_dict(f) for f in folders_raw}
 
     def get_speech(self, speech_id, otid=None):
         # API URL

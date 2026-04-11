@@ -104,29 +104,50 @@ class OtterAI:
             source: Source filter (default "owned").
 
         Yields:
-            Speech: one typed Speech per record, in server order.
+            Speech: one typed Speech per record, with duplicates removed.
+                Pages overlap because Otter's ``last_load_ts`` cursor is
+                timestamp-inclusive, so consecutive pages re-emit speeches
+                around the boundary. Dedup is done here so callers get a
+                clean stream.
 
         Raises:
             OtterAIException: if any page request returns a non-200 status.
         """
-        # The Otter backend requires ``modified_after`` on every paginated
-        # call — omitting it on the second page returns a 400 with
-        # "missing modified_after". It also rejects 0 the same way
-        # (treated as falsy), so default to 1 (epoch + 1s), which is
-        # effectively "all time" for any real recording.
-        effective_after = 1 if not modified_after else modified_after
+        # Otter's pagination is quirky in two ways:
+        #
+        # 1. Passing ``modified_after`` on the very first call (with no
+        #    cursor) causes the API to return an undocumented short
+        #    result with ``end_of_list=True``. To get the real full set
+        #    the first call must omit ``modified_after`` (when the
+        #    caller isn't explicitly filtering).
+        # 2. On every call AFTER the first, ``modified_after`` IS
+        #    required — omitting it returns 400 "missing modified_after".
+        #    The server also treats 0 as missing, so fall back to 1.
+        #
+        # So we track whether the caller wanted a filter and only
+        # auto-inject ``modified_after=1`` on subsequent pages.
+        caller_after = None if not modified_after else modified_after
 
         last_load_ts = None
         seen_tokens = set()
+        seen_otids = set()
+        first_call = True
 
         while True:
+            if first_call and caller_after is None:
+                request_after = None
+            else:
+                request_after = caller_after if caller_after is not None else 1
+
             resp = self.get_speeches(
                 folder=folder,
                 page_size=page_size,
                 source=source,
                 last_load_ts=last_load_ts,
-                modified_after=effective_after,
+                modified_after=request_after,
             )
+            first_call = False
+
             status = resp.get('status')
             if status != 200:
                 raise OtterAIException(
@@ -134,7 +155,15 @@ class OtterAI:
                 )
             data = resp.get('data', {}) or {}
             batch = data.get('speeches', []) or []
+
+            new_in_batch = 0
             for raw in batch:
+                otid = raw.get('otid')
+                if otid and otid in seen_otids:
+                    continue
+                if otid:
+                    seen_otids.add(otid)
+                new_in_batch += 1
                 yield Speech.from_api_dict(raw)
 
             if not batch:
@@ -143,6 +172,10 @@ class OtterAI:
                 break
             next_token = data.get('last_load_ts')
             if next_token is None or next_token in seen_tokens:
+                break
+            # Defensive: if a whole page produced nothing new after dedup,
+            # we're stuck in an overlap loop and should bail.
+            if new_in_batch == 0:
                 break
             seen_tokens.add(next_token)
             last_load_ts = next_token

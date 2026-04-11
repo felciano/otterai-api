@@ -111,8 +111,10 @@ class OtterAI:
         """
         # The Otter backend requires ``modified_after`` on every paginated
         # call — omitting it on the second page returns a 400 with
-        # "missing modified_after". Default to 0 so "all time" still works.
-        effective_after = 0 if modified_after is None else modified_after
+        # "missing modified_after". It also rejects 0 the same way
+        # (treated as falsy), so default to 1 (epoch + 1s), which is
+        # effectively "all time" for any real recording.
+        effective_after = 1 if not modified_after else modified_after
 
         last_load_ts = None
         seen_tokens = set()
